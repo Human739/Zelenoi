@@ -382,7 +382,7 @@ app.route('/video').get((req, res) => {
   res.setHeader('Content-Range', `bytes ${start}-${end}/${fileSize}`);
   res.setHeader('Content-Length', end - start + 1);
   fs.createReadStream(video.fullPath, { start, end }).pipe(res);
-}).head('/video', (_req, res) => {
+}).head((_req, res) => {
   const video = getStoredVideo();
   if (!video) return res.status(404).end();
   res.setHeader('Content-Type', getVideoContentType(video.filename, video.contentType));
