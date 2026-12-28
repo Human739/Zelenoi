@@ -1,0 +1,289 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#090b10">
+  <title>Video Room</title>
+  <style>
+    :root { color-scheme: dark; font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100vh; background: radial-gradient(ellipse at 50% -20%, #202943 0, #0c1019 42%, #080a0f 80%); color: #f4f6fb; display: grid; place-items: center; padding: 28px 16px; }
+    main { width: min(860px, 100%); }
+    .brand { display: flex; align-items: center; justify-content: center; gap: 10px; margin-bottom: 25px; color: #e9edff; font-size: 13px; letter-spacing: .18em; text-transform: uppercase; font-weight: 700; }
+    .brand-mark { width: 9px; height: 9px; border-radius: 50%; background: #9c8cff; box-shadow: 0 0 18px #9c8cff; }
+    .panel { border: 1px solid rgba(255,255,255,.1); background: rgba(14,18,28,.82); border-radius: 22px; padding: clamp(18px, 4vw, 34px); box-shadow: 0 24px 90px rgba(0,0,0,.35); backdrop-filter: blur(16px); }
+    h1 { margin: 0; text-align: center; font-size: clamp(25px, 5vw, 38px); letter-spacing: -.04em; }
+    .sub { color: #9ba5ba; text-align: center; margin: 10px auto 25px; max-width: 560px; line-height: 1.55; font-size: 14px; }
+    .drop { border: 1px dashed #46516b; background: rgba(255,255,255,.025); border-radius: 16px; min-height: 142px; display: grid; place-items: center; text-align: center; padding: 22px; cursor: pointer; transition: .2s ease; }
+    .drop:hover, .drop.drag { border-color: #a294ff; background: rgba(156,140,255,.08); }
+    .upload-icon { font-size: 26px; margin-bottom: 8px; }
+    .drop strong { display: block; font-size: 15px; overflow-wrap: anywhere; }
+    .drop small { display: block; color: #8994aa; margin-top: 7px; }
+    input[type=file] { display: none; }
+    .row { display: flex; gap: 10px; margin-top: 13px; }
+    input[type=password] { min-width: 0; flex: 1; border: 1px solid #313b50; background: #0a0e17; color: white; border-radius: 11px; padding: 13px 14px; outline: none; }
+    input[type=password]:focus { border-color: #9c8cff; }
+    button { border: 0; border-radius: 11px; padding: 0 19px; background: #a293ff; color: #11101a; font-weight: 750; cursor: pointer; transition: .2s ease; }
+    button:hover { background: #b8adff; transform: translateY(-1px); }
+    button:disabled { opacity: .5; cursor: not-allowed; transform: none; }
+    .progress-wrap { display: none; margin-top: 17px; }
+    .progress-top { display: flex; justify-content: space-between; gap: 12px; color: #aeb8cb; font-size: 12px; margin-bottom: 8px; }
+    .track { height: 6px; background: #252d3e; overflow: hidden; border-radius: 99px; }
+    .bar { height: 100%; width: 0; border-radius: inherit; background: linear-gradient(90deg, #8174ef, #b8adff); transition: width .12s; }
+    .notice { min-height: 20px; color: #aab5c9; font-size: 13px; margin-top: 12px; text-align: center; line-height: 1.5; }
+    .notice.error { color: #ff929c; }
+    .notice.success { color: #93e4bd; }
+    .player { display: none; margin-top: 24px; }
+    video { width: 100%; max-height: 62vh; background: #000; border-radius: 14px; display: block; }
+    .file-info { display: flex; flex-wrap: wrap; gap: 7px 15px; justify-content: space-between; align-items: center; color: #aab5c9; font-size: 12px; margin-top: 12px; }
+    .links { display: flex; flex-wrap: wrap; gap: 8px; }
+    .links button { padding: 9px 12px; font-size: 12px; background: #20283a; color: #e5eaff; border: 1px solid #34405a; }
+    .links button:hover { background: #2b3550; }
+    .empty { text-align: center; color: #7f8ba3; font-size: 13px; padding: 17px 0 0; }
+    .foot { color: #69758b; text-align: center; font-size: 11px; margin-top: 17px; line-height: 1.5; }
+    .hint { margin: 15px 0 0; padding: 12px 14px; border-radius: 12px; background: rgba(156,140,255,.06); border: 1px solid rgba(156,140,255,.12); color: #9ba5ba; font-size: 12px; line-height: 1.55; }
+    @media (max-width: 540px) { .row { flex-direction: column; } .row button { min-height: 44px; } .file-info { align-items: flex-start; flex-direction: column; } }
+  </style>
+</head>
+<body>
+  <main>
+    <div class="brand"><span class="brand-mark"></span> VIDEO ROOM</div>
+    <section class="panel">
+      <h1>Твоё видео. Без лишнего.</h1>
+      <p class="sub">Загрузи один большой видеофайл и получи прямую ссылку. Файл отправляется небольшими частями, поэтому после обрыва соединения загрузку можно продолжить.</p>
+
+      <label class="drop" id="drop" for="file">
+        <span><span class="upload-icon">↥</span><strong id="file-title">Выбери видеофайл или перетащи сюда</strong><small id="file-sub">MKV, MP4, MOV, WEBM, AVI · файл хранится на сервере</small></span>
+      </label>
+      <input id="file" type="file" accept="video/*,.mkv,.avi,.m4v,.mpg,.mpeg">
+
+      <div class="row">
+        <input id="password" type="password" autocomplete="current-password" placeholder="Пароль для загрузки">
+        <button id="upload" disabled>Загрузить / продолжить</button>
+      </div>
+      <div class="progress-wrap" id="progress-wrap">
+        <div class="progress-top"><span id="progress-label">Подготовка…</span><span id="progress-value">0%</span></div>
+        <div class="track"><div class="bar" id="bar"></div></div>
+      </div>
+      <div class="notice" id="notice" role="status" aria-live="polite"></div>
+
+      <div class="player" id="player">
+        <video id="video" controls playsinline preload="metadata"></video>
+        <div class="file-info">
+          <span id="current-file"></span>
+          <div class="links">
+            <button id="copy-page">Ссылка на сайт</button>
+            <button id="copy-video">Прямая ссылка /video</button>
+          </div>
+        </div>
+      </div>
+      <div class="hint">Если загрузка оборвалась: выбери тот же самый файл ещё раз, введи тот же пароль и нажми «Загрузить / продолжить». Уже принятые части повторно отправляться не будут.</div>
+      <p class="sub" style="margin:12px auto 0">MKV принимается без перекодирования. Но возможность воспроизведения зависит от кодеков внутри файла и поддержки MKV самим браузером или Rave. Если встроенный плеер не играет, попробуй прямую ссылку.</p>
+      <div class="empty" id="empty">Видео пока не добавлено.</div>
+    </section>
+    <div class="foot">Ссылка /video публичная: любой, у кого она есть, сможет открыть видео. Не размещай личные или конфиденциальные файлы.</div>
+  </main>
+
+  <script>
+    const fileInput = document.getElementById('file');
+    const drop = document.getElementById('drop');
+    const uploadButton = document.getElementById('upload');
+    const passwordInput = document.getElementById('password');
+    const notice = document.getElementById('notice');
+    const progressWrap = document.getElementById('progress-wrap');
+    const progressBar = document.getElementById('bar');
+    const progressValue = document.getElementById('progress-value');
+    const progressLabel = document.getElementById('progress-label');
+    const player = document.getElementById('player');
+    const video = document.getElementById('video');
+    const empty = document.getElementById('empty');
+    const CHUNK_FALLBACK = 4 * 1024 * 1024;
+    let selectedFile = null;
+    let uploading = false;
+
+    function formatBytes(bytes) {
+      if (!Number.isFinite(bytes)) return '';
+      const units = ['Б', 'КБ', 'МБ', 'ГБ', 'ТБ'];
+      let value = bytes, unit = 0;
+      while (value >= 1024 && unit < units.length - 1) { value /= 1024; unit++; }
+      return `${value.toFixed(unit > 1 ? 2 : 1)} ${units[unit]}`;
+    }
+    function setNotice(message, type = '') {
+      notice.textContent = message;
+      notice.className = `notice ${type}`;
+    }
+    function setProgress(done, total, label) {
+      const percent = total ? Math.min(100, Math.floor(done / total * 100)) : 0;
+      progressWrap.style.display = 'block';
+      progressLabel.textContent = label;
+      progressValue.textContent = `${percent}% · ${formatBytes(done)} / ${formatBytes(total)}`;
+      progressBar.style.width = `${percent}%`;
+    }
+    function selectFile(file) {
+      if (!file) return;
+      selectedFile = file;
+      document.getElementById('file-title').textContent = file.name;
+      document.getElementById('file-sub').textContent = `${formatBytes(file.size)} · готов к загрузке или продолжению`;
+      uploadButton.disabled = false;
+      setNotice('');
+    }
+    fileInput.addEventListener('change', () => selectFile(fileInput.files[0]));
+    ['dragenter', 'dragover'].forEach(eventName => drop.addEventListener(eventName, event => {
+      event.preventDefault(); drop.classList.add('drag');
+    }));
+    ['dragleave', 'drop'].forEach(eventName => drop.addEventListener(eventName, event => {
+      event.preventDefault(); drop.classList.remove('drag');
+    }));
+    drop.addEventListener('drop', event => selectFile(event.dataTransfer.files[0]));
+
+    function bytesToHex(buffer) {
+      return Array.from(new Uint8Array(buffer), byte => byte.toString(16).padStart(2, '0')).join('');
+    }
+    async function fingerprintFile(file) {
+      if (!crypto.subtle) throw new Error('Для безопасной проверки файла нужен HTTPS. Открой опубликованный сайт через HTTPS.');
+      const sampleSize = Math.min(1024 * 1024, file.size);
+      const first = await file.slice(0, sampleSize).arrayBuffer();
+      const last = await file.slice(Math.max(0, file.size - sampleSize), file.size).arrayBuffer();
+      const nameBytes = new TextEncoder().encode(`${file.name}\n${file.size}\n${file.lastModified}\n`);
+      const combined = new Uint8Array(nameBytes.length + first.byteLength + last.byteLength);
+      combined.set(nameBytes, 0);
+      combined.set(new Uint8Array(first), nameBytes.length);
+      combined.set(new Uint8Array(last), nameBytes.length + first.byteLength);
+      return bytesToHex(await crypto.subtle.digest('SHA-256', combined));
+    }
+    async function apiJson(url, options) {
+      const response = await fetch(url, options);
+      let data = {};
+      try { data = await response.json(); } catch {}
+      if (!response.ok) throw new Error(data.error || `Ошибка сервера (${response.status}).`);
+      return data;
+    }
+    function uploadChunk(url, blob, password, contentRange, onProgress) {
+      return new Promise((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open('PUT', url);
+        xhr.setRequestHeader('X-Upload-Password', password);
+        xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+        xhr.setRequestHeader('Content-Range', contentRange);
+        xhr.upload.onprogress = event => { if (event.lengthComputable) onProgress(event.loaded); };
+        xhr.onload = () => {
+          let data = {};
+          try { data = JSON.parse(xhr.responseText); } catch {}
+          if (xhr.status >= 200 && xhr.status < 300) resolve(data);
+          else reject(new Error(data.error || `Не удалось отправить часть файла (${xhr.status}).`));
+        };
+        xhr.onerror = () => reject(new Error('Ошибка соединения во время отправки части файла.'));
+        xhr.onabort = () => reject(new Error('Загрузка части отменена.'));
+        xhr.send(blob);
+      });
+    }
+    const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+    uploadButton.addEventListener('click', startUpload);
+    async function startUpload() {
+      if (!selectedFile || uploading) return;
+      const password = passwordInput.value;
+      if (!password) return setNotice('Введи пароль для загрузки.', 'error');
+
+      uploading = true;
+      uploadButton.disabled = true;
+      progressWrap.style.display = 'block';
+      setProgress(0, selectedFile.size, 'Проверка выбранного файла…');
+
+      try {
+        const fingerprint = await fingerprintFile(selectedFile);
+        const storageKey = `rave-video-upload:${fingerprint}`;
+        let uploadId = localStorage.getItem(storageKey);
+        if (!uploadId) {
+          uploadId = crypto.randomUUID();
+          localStorage.setItem(storageKey, uploadId);
+        }
+
+        setNotice('Подключение к серверу…');
+        const session = await apiJson('/api/uploads/init', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Upload-Password': password },
+          body: JSON.stringify({ uploadId, filename: selectedFile.name, size: selectedFile.size, fingerprint })
+        });
+        const chunkSize = session.chunkSize || CHUNK_FALLBACK;
+        const totalChunks = session.totalChunks || Math.ceil(selectedFile.size / chunkSize);
+        const received = new Set(session.receivedChunks || []);
+        let completedBytes = 0;
+        for (const index of received) {
+          completedBytes += Math.min(chunkSize, selectedFile.size - index * chunkSize);
+        }
+        setProgress(completedBytes, selectedFile.size, `Продолжаю загрузку · готово частей: ${received.size}/${totalChunks}`);
+
+        for (let index = 0; index < totalChunks; index++) {
+          if (received.has(index)) continue;
+          const start = index * chunkSize;
+          const end = Math.min(start + chunkSize, selectedFile.size);
+          const blob = selectedFile.slice(start, end);
+          const range = `bytes ${start}-${end - 1}/${selectedFile.size}`;
+          let sent = false;
+          let lastError;
+
+          for (let attempt = 1; attempt <= 3 && !sent; attempt++) {
+            try {
+              await uploadChunk(
+                `/api/uploads/${encodeURIComponent(uploadId)}/chunks/${index}`,
+                blob,
+                password,
+                range,
+                currentBytes => setProgress(completedBytes + currentBytes, selectedFile.size, `Отправляю часть ${index + 1}/${totalChunks}${attempt > 1 ? ` · попытка ${attempt}` : ''}`)
+              );
+              sent = true;
+              completedBytes += blob.size;
+              received.add(index);
+              setProgress(completedBytes, selectedFile.size, `Загружено частей: ${received.size}/${totalChunks}`);
+            } catch (error) {
+              lastError = error;
+              if (attempt < 3) await sleep(900 * attempt);
+            }
+          }
+          if (!sent) throw lastError || new Error('Не удалось загрузить одну из частей.');
+        }
+
+        setProgress(selectedFile.size, selectedFile.size, 'Сохранение видео…');
+        const result = await apiJson(`/api/uploads/${encodeURIComponent(uploadId)}/complete`, {
+          method: 'POST',
+          headers: { 'X-Upload-Password': password }
+        });
+        localStorage.removeItem(storageKey);
+        setProgress(selectedFile.size, selectedFile.size, 'Готово');
+        setNotice('Видео загружено. Прямая ссылка готова.', 'success');
+        showVideo(result.filename, result.size);
+      } catch (error) {
+        setNotice(`${error.message} Уже загруженные части сохранены. Выбери тот же файл и нажми продолжить.`, 'error');
+      } finally {
+        uploading = false;
+        uploadButton.disabled = !selectedFile;
+      }
+    }
+
+    function showVideo(filename, size) {
+      video.src = `/video?v=${Date.now()}`;
+      player.style.display = 'block';
+      empty.style.display = 'none';
+      document.getElementById('current-file').textContent = `${filename || 'Видео'} · ${formatBytes(size || 0)}`;
+    }
+    async function loadStatus() {
+      try {
+        const response = await fetch('/api/status', { cache: 'no-store' });
+        const data = await response.json();
+        if (data.ready) showVideo(data.filename, data.size);
+      } catch { /* The upload panel remains usable if status check fails. */ }
+    }
+    async function copyText(value, label) {
+      try {
+        await navigator.clipboard.writeText(value);
+        setNotice(`${label} скопирована.`, 'success');
+      } catch { setNotice(`Не удалось скопировать. Ссылка: ${value}`, 'error'); }
+    }
+    document.getElementById('copy-page').addEventListener('click', () => copyText(location.origin, 'Ссылка на сайт'));
+    document.getElementById('copy-video').addEventListener('click', () => copyText(`${location.origin}/video`, 'Прямая ссылка на видео'));
+    loadStatus();
+  </script>
+</body>
+</html>
