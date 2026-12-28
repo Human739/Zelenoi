@@ -1,69 +1,59 @@
-# Video Room — один большой видеофайл для просмотра по ссылке
+# VIDEO ROOM 3.0 — Railway Storage Bucket edition
 
-Лёгкий Node.js-сайт для хранения одного видеофайла. Принимает MKV и другие распространённые видеоформаты, загружает файл порциями с возможностью продолжить после обрыва соединения и отдаёт видео с поддержкой HTTP byte ranges (`Accept-Ranges`, `206 Partial Content`). Сервер не перекодирует видео.
+Minimal Node.js app for hosting one large video file. It accepts MKV and common video containers, uploads the file directly from the browser to a private Railway S3-compatible Bucket using resumable multipart uploads, and serves `/video` by redirecting to a fresh presigned S3 URL. No transcoding and no multi-GB buffering or disk staging on the Railway service.
 
-## Как работает загрузка
+## Important design details
 
-1. Браузер вычисляет короткий SHA-256-отпечаток выбранного файла.
-2. Сервер создаёт временный файл нужного размера и возвращает размер части (по умолчанию 4 MiB).
-3. Браузер отправляет части отдельными запросами. Сервер пишет каждую часть напрямую по её смещению на диске и сохраняет список полученных частей.
-4. Если соединение оборвалось, выбери тот же файл повторно и нажми «Загрузить / продолжить». Уже сохранённые части пропускаются.
-5. После получения всех частей временный файл атомарно становится текущим видео. Предыдущее видео заменяется.
+- GitHub stores only this code. The actual video is stored in Railway Bucket.
+- Browser uploads parts directly to the Bucket using short-lived presigned `UploadPart` URLs. Video bytes do not pass through the Railway app, avoiding app memory/disk use and service egress for the upload path.
+- The server stores only small JSON session metadata in the Bucket and uses S3 `ListParts` to resume an interrupted upload after a page refresh or a server redeploy.
+- S3 multipart uploads require each non-final part to be at least 5 MiB. Set `CHUNK_SIZE_MB=16` (recommended); do not leave the old 4 MiB setting.
+- `/video` redirects to a freshly signed `GetObject` URL. The Bucket remains private. The redirect URL is temporary (7 days), while `/video` remains the stable share link. Range streaming is handled by the S3 object endpoint after the redirect.
+- Browser upload requires Bucket CORS. The server attempts to configure CORS at startup using the Bucket's read/write credentials. It allows browser PUT/GET/HEAD from any origin; the bucket is still private and uploads still require the password-protected server to issue a signed URL.
+- The published `/video` route is intentionally available to anyone who knows the site URL. Do not upload private or confidential videos.
 
-В памяти сервера находится только отдельная часть (по умолчанию 4 MiB), а не весь многогигабайтный файл. На диске не создаётся вторая полная копия во время сборки.
+## Railway setup
 
-## Локальный запуск
+1. Keep the existing Railway service and GitHub repository. Replace the project files with this version, preserving the `public/index.html` path.
+2. In the Railway Bucket's **Credentials** tab, use **Add to Service** and select the existing `Zelenoi` service with **AWS SDK (Generic)** and **Read and write**.
+3. In `Zelenoi → Variables`, confirm these variables exist (values must remain secret):
+   - `AWS_ENDPOINT_URL`
+   - `AWS_DEFAULT_REGION`
+   - `AWS_S3_BUCKET_NAME`
+   - `AWS_ACCESS_KEY_ID`
+   - `AWS_SECRET_ACCESS_KEY`
+4. Keep or set the app variables:
+   - `UPLOAD_PASSWORD` — a long, unique upload password.
+   - `MAX_UPLOAD_GB=10` — application-side maximum. The Free plan Bucket workspace cap is 10 GB total, so leave room for metadata/other objects; for a single ~7 GB video this is sufficient if the workspace has no other Bucket data.
+   - `CHUNK_SIZE_MB=16` — required recommended part size (5 MiB minimum for every non-final S3 multipart part).
+   - `VIDEO_DIR` is no longer used; it can remain, but the app will not write video data to `/data`.
+5. Do not delete `zelenoi-volume` yet. This version does not use the Volume, but keep it until the new deploy and first video playback are verified.
+6. Commit and push. Railway should build and deploy automatically. Check `/health`; it returns `bucketConfigured: true` if the five required AWS variables were present at process startup.
+7. Open the site, choose the MKV, enter `UPLOAD_PASSWORD`, and upload. The app will display progress and can resume by selecting the same file again after an interruption.
+8. Copy `https://<your-service-domain>/video` and try it in Rave. The URL is stable; it redirects to a temporary signed object URL.
 
-Нужен Node.js 18 или новее.
+## Replacing a video
+
+The Bucket free-plan storage cap is 10 GB across the workspace. To make room for a replacement, the UI asks for confirmation and deletes the currently published object before starting the new upload. The old video will therefore be unavailable during the replacement upload. Do not confirm unless that is acceptable.
+
+## Pricing / limits
+
+Railway currently bills Bucket storage at $0.015 per GB-month. On the Free plan, up to 10 GB-month is available and the cost counts against the workspace's $5 monthly resource credit. Bucket S3 API operations and Bucket egress are free. The direct browser-to-Bucket upload avoids sending the multi-GB payload through the Railway service. The Bucket capacity is a workspace-wide limit, not a promise of unlimited free storage. Review the current Railway Bucket billing page before storing the file long-term.
+
+Official docs:
+- https://docs.railway.com/storage-buckets
+- https://docs.railway.com/storage-buckets/uploading-serving
+- https://docs.railway.com/storage-buckets/billing
+
+## Local development
+
+Node.js 18+ is required.
 
 ```bash
 npm install
 cp .env.example .env
-```
-
-В `.env` задай свой `UPLOAD_PASSWORD`. Затем:
-
-```bash
+# Fill the AWS_* values and UPLOAD_PASSWORD in .env
 npm start
 ```
 
-Открой `http://localhost:3000`.
-
-## Размещение на Railway через GitHub
-
-1. Создай приватный или публичный репозиторий GitHub и загрузи в него содержимое этой папки. Видео в репозиторий не добавляй.
-2. В Railway создай проект и выбери деплой из GitHub-репозитория (`Connect Repo`). Railway будет автоматически собирать и запускать Node.js-приложение при обновлении ветки.
-3. В настройках сервиса создай Volume и установи Mount Path: `/data`.
-4. В Variables добавь:
-   - `UPLOAD_PASSWORD` — длинный уникальный пароль;
-   - `VIDEO_DIR` — `/data`;
-   - `MAX_UPLOAD_GB` — лимит размера видео, например `20`;
-   - `CHUNK_SIZE_MB` — `4` (можно оставить это значение).
-5. В Settings → Networking создай публичный домен. Railway предоставляет HTTPS.
-6. Открой домен, введи `UPLOAD_PASSWORD`, выбери MKV и нажми «Загрузить / продолжить».
-7. После загрузки скопируй прямую ссылку `/video` и проверь её в Rave.
-
-Официальная инструкция Railway по подключению GitHub: https://docs.railway.com/services
-Инструкция Railway по постоянным дискам: https://docs.railway.com/volumes
-
-## Важные ограничения и стоимость
-
-- Текущий проект хранит один опубликованный файл. Новая успешная загрузка заменяет предыдущую.
-- Временные незавершённые загрузки хранятся до 7 дней, затем удаляются автоматически при запуске сервера.
-- Railway ограничивает время загрузки тела одного HTTP-запроса пятью минутами. Небольшие отдельные запросы помогают не упираться в лимит одного запроса.
-- На Railway Free volume имеет размер 0,5 GB, Hobby — до 5 GB, Pro — базово 50 GB (доступны увеличения). Убедись, что выбранного объёма достаточно. При первой загрузке места должно хватать на один файл. При замене старый файл сохраняется до завершения новой загрузки, поэтому временно понадобится место примерно под оба файла. Для видео на несколько GB проверь объём диска и стоимость исходящего трафика перед публикацией.
-- Railway Hobby сейчас начинается с $5/месяц плюс возможные расходы ресурсов; тарифы и лимиты могут меняться.
-- У GitHub максимальный размер одного обычного git-объекта — 100 MB. Храни в GitHub только код, а само видео — на подключённом Volume.
-- Публичная ссылка `/video` не защищена паролем. Пароль требуется только для загрузки. Не размещай конфиденциальные файлы.
-- MKV — контейнер, а не кодек. Приложение Rave и устройство должны поддерживать кодеки видео и аудио внутри файла. Поддержка формата на сервере не гарантирует, что встроенный плеер Rave его воспроизведёт.
-- Видео должно открываться по HTTPS; Range-запросы должны проходить без блокировки.
-
-## Переменные окружения
-
-| Переменная | Значение по умолчанию | Назначение |
-|---|---:|---|
-| `PORT` | `3000` | Порт сервера; хостинг задаёт автоматически |
-| `UPLOAD_PASSWORD` | небезопасное значение для локального запуска | Пароль загрузки; обязательно замени перед публикацией |
-| `VIDEO_DIR` | `./data` | Каталог постоянного хранения |
-| `MAX_UPLOAD_GB` | `100` | Максимальный размер итогового видео в GiB |
-| `CHUNK_SIZE_MB` | `4` | Размер одного запроса загрузки в MiB |
+The object store must support the S3 API operations for multipart uploads, presigned URLs, CORS, and object reads.

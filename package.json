@@ -1,8 +1,8 @@
 {
-  "name": "rave-video-room",
-  "version": "2.0.0",
+  "name": "rave-video-room-s3",
+  "version": "3.0.0",
   "private": true,
-  "description": "A lightweight single-video host with resumable chunk uploads and HTTP Range streaming.",
+  "description": "Single-video host with resumable browser-to-S3 multipart uploads and presigned Range streaming.",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
@@ -13,6 +13,8 @@
     "node": ">=18"
   },
   "dependencies": {
+    "@aws-sdk/client-s3": "^3.900.0",
+    "@aws-sdk/s3-request-presigner": "^3.900.0",
     "dotenv": "^16.4.7",
     "express": "^4.21.2",
     "mime-types": "^2.1.35"

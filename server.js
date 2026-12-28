@@ -4,92 +4,126 @@ require('dotenv').config();
 
 const express = require('express');
 const mime = require('mime-types');
-const fs = require('fs');
-const path = require('path');
 const crypto = require('crypto');
+const path = require('path');
+const {
+  S3Client,
+  CreateMultipartUploadCommand,
+  UploadPartCommand,
+  ListPartsCommand,
+  CompleteMultipartUploadCommand,
+  AbortMultipartUploadCommand,
+  PutObjectCommand,
+  GetObjectCommand,
+  HeadObjectCommand,
+  DeleteObjectCommand,
+  PutBucketCorsCommand
+} = require('@aws-sdk/client-s3');
+const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
 
 const app = express();
 app.disable('x-powered-by');
 app.set('trust proxy', 1);
+app.use(express.json({ limit: '64kb' }));
 
 const PORT = Number(process.env.PORT || 3000);
-const VIDEO_DIR = path.resolve(process.env.VIDEO_DIR || path.join(__dirname, 'data'));
-const TEMP_DIR = path.join(VIDEO_DIR, 'tmp');
-const MAX_UPLOAD_GB = Math.max(1, Number(process.env.MAX_UPLOAD_GB || 100));
+const MAX_UPLOAD_GB = Math.max(1, Number(process.env.MAX_UPLOAD_GB || 10));
 const MAX_UPLOAD_BYTES = MAX_UPLOAD_GB * 1024 * 1024 * 1024;
-const CHUNK_SIZE = Math.max(1, Number(process.env.CHUNK_SIZE_MB || 4)) * 1024 * 1024;
-const UPLOAD_PASSWORD = process.env.UPLOAD_PASSWORD || 'change-this-password';
-const META_PATH = path.join(VIDEO_DIR, 'current-video.json');
+const PART_SIZE_MB = Math.max(5, Number(process.env.CHUNK_SIZE_MB || 16));
+const PART_SIZE = PART_SIZE_MB * 1024 * 1024;
+const UPLOAD_PASSWORD = process.env.UPLOAD_PASSWORD || '';
+const BUCKET = process.env.AWS_S3_BUCKET_NAME || '';
+const ENDPOINT = process.env.AWS_ENDPOINT_URL || 'https://t3.storageapi.dev';
+const REGION = process.env.AWS_DEFAULT_REGION || 'auto';
+const ACCESS_KEY_ID = process.env.AWS_ACCESS_KEY_ID || '';
+const SECRET_ACCESS_KEY = process.env.AWS_SECRET_ACCESS_KEY || '';
+const CURRENT_KEY = 'rave/current-video.json';
+const SESSION_PREFIX = 'rave/sessions/';
 const SESSION_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+const SIGNED_URL_SECONDS = 7 * 24 * 60 * 60;
+const allowedExtensions = new Set(['.mkv', '.mp4', '.m4v', '.mov', '.webm', '.avi', '.mpeg', '.mpg']);
 
-fs.mkdirSync(TEMP_DIR, { recursive: true });
+const bucketConfigured = Boolean(BUCKET && ACCESS_KEY_ID && SECRET_ACCESS_KEY && ENDPOINT);
+const s3 = bucketConfigured ? new S3Client({
+  region: REGION,
+  endpoint: ENDPOINT,
+  credentials: { accessKeyId: ACCESS_KEY_ID, secretAccessKey: SECRET_ACCESS_KEY },
+  // Railway's current bucket URLs are virtual-hosted style. Set AWS_S3_URL_STYLE=path
+  // only for a bucket whose Credentials tab explicitly says path-style.
+  forcePathStyle: String(process.env.AWS_S3_URL_STYLE || '').toLowerCase() === 'path'
+}) : null;
 
-const allowedExtensions = new Set([
-  '.mkv', '.mp4', '.m4v', '.mov', '.webm', '.avi', '.mpeg', '.mpg', '.m4v'
-]);
-const activeChunks = new Set();
-
-function readJson(filePath) {
-  try { return JSON.parse(fs.readFileSync(filePath, 'utf8')); }
-  catch { return null; }
-}
-
-function writeJsonAtomic(filePath, value) {
-  const tempPath = `${filePath}.${crypto.randomUUID()}.tmp`;
-  fs.writeFileSync(tempPath, JSON.stringify(value, null, 2));
-  fs.renameSync(tempPath, filePath);
-}
-
-function readMetadata() {
-  const value = readJson(META_PATH);
-  if (!value || typeof value.filename !== 'string') return null;
-  return value;
-}
-
-function writeMetadata(metadata) {
-  writeJsonAtomic(META_PATH, metadata);
-}
-
-function getVideoContentType(filename, fallback) {
-  const ext = path.extname(filename).toLowerCase();
-  if (ext === '.mkv') return 'video/x-matroska';
-  return mime.lookup(ext) || fallback || 'application/octet-stream';
-}
-
-function getStoredVideo() {
-  const meta = readMetadata();
-  if (!meta) return null;
-  const fullPath = path.join(VIDEO_DIR, meta.filename);
-  try {
-    const stat = fs.statSync(fullPath);
-    if (!stat.isFile()) return null;
-    return { ...meta, fullPath, size: stat.size, stat };
-  } catch {
-    return null;
-  }
+function requireBucket(_req, res, next) {
+  if (!s3) return res.status(503).json({ error: 'Не настроено подключение к Storage Bucket. Проверь AWS_* переменные Railway.' });
+  next();
 }
 
 function safeOriginalName(input) {
-  return path.basename(String(input || '').replace(/\\/g, '/')).slice(0, 240);
+  return path.basename(String(input || '').replace(/\\/g, '/')).replace(/[\r\n\0]/g, '').slice(0, 240);
 }
 
-function getSessionPaths(uploadId) {
-  const dir = path.join(TEMP_DIR, uploadId);
-  return {
-    dir,
-    metadata: path.join(dir, 'upload.json'),
-    file: path.join(dir, 'upload.part')
-  };
+function contentTypeFor(filename) {
+  if (path.extname(filename).toLowerCase() === '.mkv') return 'video/x-matroska';
+  return mime.lookup(filename) || 'application/octet-stream';
 }
 
-function readSession(uploadId) {
-  const paths = getSessionPaths(uploadId);
-  const metadata = readJson(paths.metadata);
-  if (!metadata || metadata.uploadId !== uploadId) return null;
-  return { ...metadata, ...paths };
+function sessionObjectKey(uploadId) {
+  return `${SESSION_PREFIX}${uploadId}.json`;
+}
+
+async function getJsonObject(key) {
+  try {
+    const result = await s3.send(new GetObjectCommand({ Bucket: BUCKET, Key: key }));
+    const body = await result.Body.transformToString();
+    return JSON.parse(body);
+  } catch (error) {
+    const status = error.$metadata && error.$metadata.httpStatusCode;
+    if (status === 404 || error.name === 'NoSuchKey' || error.name === 'NotFound') return null;
+    throw error;
+  }
+}
+
+async function putJsonObject(key, value) {
+  await s3.send(new PutObjectCommand({
+    Bucket: BUCKET,
+    Key: key,
+    Body: JSON.stringify(value),
+    ContentType: 'application/json; charset=utf-8',
+    CacheControl: 'no-store'
+  }));
+}
+
+async function listAllParts(session) {
+  const parts = [];
+  let partNumberMarker;
+  do {
+    const result = await s3.send(new ListPartsCommand({
+      Bucket: BUCKET,
+      Key: session.key,
+      UploadId: session.multipartUploadId,
+      PartNumberMarker: partNumberMarker
+    }));
+    parts.push(...(result.Parts || []));
+    partNumberMarker = result.IsTruncated ? result.NextPartNumberMarker : undefined;
+  } while (partNumberMarker !== undefined);
+  return parts.sort((a, b) => a.PartNumber - b.PartNumber);
+}
+
+async function getUploadSession(uploadId) {
+  const session = await getJsonObject(sessionObjectKey(uploadId));
+  if (!session || session.uploadId !== uploadId) return null;
+  if (Date.now() - Date.parse(session.updatedAt || session.createdAt) > SESSION_MAX_AGE_MS) {
+    await s3.send(new AbortMultipartUploadCommand({
+      Bucket: BUCKET, Key: session.key, UploadId: session.multipartUploadId
+    })).catch(() => {});
+    await s3.send(new DeleteObjectCommand({ Bucket: BUCKET, Key: sessionObjectKey(uploadId) }));
+    return null;
+  }
+  return session;
 }
 
 function requireUploadPassword(req, res, next) {
+  if (!UPLOAD_PASSWORD) return res.status(503).json({ error: 'На сервере не задан UPLOAD_PASSWORD.' });
   const supplied = Buffer.from(req.get('x-upload-password') || '');
   const expected = Buffer.from(UPLOAD_PASSWORD);
   const matches = supplied.length === expected.length && crypto.timingSafeEqual(supplied, expected);
@@ -106,291 +140,227 @@ function requireUploadId(req, res, next) {
   next();
 }
 
-function sessionResponse(session) {
+function sessionResponse(session, receivedChunks) {
   return {
     ok: true,
     uploadId: session.uploadId,
-    chunkSize: session.chunkSize,
-    totalChunks: session.totalChunks,
-    receivedChunks: session.receivedChunks,
+    chunkSize: session.partSize,
+    totalChunks: session.totalParts,
+    receivedChunks,
     filename: session.originalName,
     size: session.size
   };
 }
 
-function cleanupExpiredSessions() {
-  const now = Date.now();
-  for (const entry of fs.readdirSync(TEMP_DIR, { withFileTypes: true })) {
-    if (!entry.isDirectory()) continue;
-    const dir = path.join(TEMP_DIR, entry.name);
-    const metadata = readJson(path.join(dir, 'upload.json'));
-    const updatedAt = Date.parse(metadata && metadata.updatedAt || metadata && metadata.createdAt || 0);
-    if (!metadata || !Number.isFinite(updatedAt) || now - updatedAt > SESSION_MAX_AGE_MS) {
-      fs.rmSync(dir, { recursive: true, force: true });
-    }
-  }
+async function getCurrentVideo() {
+  return getJsonObject(CURRENT_KEY);
 }
 
-cleanupExpiredSessions();
+app.get('/health', (_req, res) => res.status(200).json({ ok: true, bucketConfigured }));
 
-app.get('/health', (_req, res) => res.status(200).json({ ok: true }));
-
-app.get('/api/status', (_req, res) => {
-  const video = getStoredVideo();
-  if (!video) return res.json({ ready: false });
-  res.json({
-    ready: true,
-    filename: video.originalName,
-    size: video.size,
-    contentType: video.contentType,
-    streamUrl: '/video'
-  });
-});
-
-// Start or resume an upload. The browser reuses the same UUID after a refresh
-// and sends a small fingerprint so a different file cannot resume the session.
-app.post('/api/uploads/init', requireUploadPassword, express.json({ limit: '32kb' }), (req, res) => {
-  const uploadId = String(req.body && req.body.uploadId || '');
-  const originalName = safeOriginalName(req.body && req.body.filename);
-  const size = Number(req.body && req.body.size);
-  const fingerprint = String(req.body && req.body.fingerprint || '');
-  const extension = path.extname(originalName).toLowerCase();
-
-  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(uploadId)) {
-    return res.status(400).json({ error: 'Некорректный идентификатор загрузки.' });
-  }
-  if (!originalName || !allowedExtensions.has(extension)) {
-    return res.status(400).json({ error: 'Поддерживаются MKV, MP4, MOV, WEBM и AVI.' });
-  }
-  if (!Number.isSafeInteger(size) || size <= 0 || size > MAX_UPLOAD_BYTES) {
-    return res.status(400).json({ error: `Недопустимый размер файла. Лимит: ${MAX_UPLOAD_GB} ГБ.` });
-  }
-  if (!/^[a-f0-9]{64}$/i.test(fingerprint)) {
-    return res.status(400).json({ error: 'Не удалось проверить файл. Попробуй выбрать его ещё раз.' });
-  }
-
-  const paths = getSessionPaths(uploadId);
-  const existing = readSession(uploadId);
-  if (existing) {
-    const sameFile = existing.originalName === originalName && existing.size === size && existing.fingerprint === fingerprint;
-    if (!sameFile) return res.status(409).json({ error: 'Этот сеанс загрузки принадлежит другому файлу. Выбери файл заново.' });
-    existing.updatedAt = new Date().toISOString();
-    writeJsonAtomic(existing.metadata, {
-      uploadId: existing.uploadId,
-      originalName: existing.originalName,
-      extension: existing.extension,
-      size: existing.size,
-      fingerprint: existing.fingerprint,
-      chunkSize: existing.chunkSize,
-      totalChunks: existing.totalChunks,
-      receivedChunks: existing.receivedChunks,
-      createdAt: existing.createdAt,
-      updatedAt: existing.updatedAt
-    });
-    return res.json(sessionResponse(existing));
-  }
-
-  if (fs.existsSync(paths.dir)) fs.rmSync(paths.dir, { recursive: true, force: true });
-  fs.mkdirSync(paths.dir, { recursive: false });
-  const totalChunks = Math.ceil(size / CHUNK_SIZE);
-  const fd = fs.openSync(paths.file, 'wx');
+app.get('/api/status', requireBucket, async (_req, res, next) => {
   try {
-    // Sparse pre-sized file: chunks are written directly at their final offsets.
-    fs.ftruncateSync(fd, size);
-  } finally {
-    fs.closeSync(fd);
-  }
-
-  const session = {
-    uploadId,
-    originalName,
-    extension,
-    size,
-    fingerprint,
-    chunkSize: CHUNK_SIZE,
-    totalChunks,
-    receivedChunks: [],
-    createdAt: new Date().toISOString(),
-    updatedAt: new Date().toISOString()
-  };
-  writeJsonAtomic(paths.metadata, session);
-  res.status(201).json(sessionResponse({ ...session, ...paths }));
+    const video = await getCurrentVideo();
+    if (!video) return res.json({ ready: false });
+    res.json({
+      ready: true,
+      filename: video.filename,
+      size: video.size,
+      contentType: video.contentType,
+      streamUrl: '/video'
+    });
+  } catch (error) { next(error); }
 });
 
-app.get('/api/uploads/:uploadId', requireUploadPassword, requireUploadId, (req, res) => {
-  const session = readSession(req.uploadId);
-  if (!session) return res.status(404).json({ error: 'Сеанс загрузки не найден. Начни загрузку заново.' });
-  res.json(sessionResponse(session));
+app.post('/api/uploads/init', requireBucket, requireUploadPassword, async (req, res, next) => {
+  try {
+    const uploadId = String(req.body && req.body.uploadId || '');
+    const originalName = safeOriginalName(req.body && req.body.filename);
+    const size = Number(req.body && req.body.size);
+    const fingerprint = String(req.body && req.body.fingerprint || '');
+    const extension = path.extname(originalName).toLowerCase();
+
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(uploadId)) {
+      return res.status(400).json({ error: 'Некорректный идентификатор загрузки.' });
+    }
+    if (!originalName || !allowedExtensions.has(extension)) {
+      return res.status(400).json({ error: 'Поддерживаются MKV, MP4, MOV, WEBM и AVI.' });
+    }
+    if (!Number.isSafeInteger(size) || size <= 0 || size > MAX_UPLOAD_BYTES) {
+      return res.status(400).json({ error: `Недопустимый размер файла. Лимит приложения: ${MAX_UPLOAD_GB} ГБ.` });
+    }
+    if (!/^[a-f0-9]{64}$/i.test(fingerprint)) {
+      return res.status(400).json({ error: 'Не удалось проверить файл. Попробуй выбрать его ещё раз.' });
+    }
+
+    const existing = await getUploadSession(uploadId);
+    if (existing) {
+      const sameFile = existing.originalName === originalName && existing.size === size && existing.fingerprint === fingerprint;
+      if (!sameFile) return res.status(409).json({ error: 'Этот сеанс принадлежит другому файлу. Выбери файл заново.' });
+      const parts = await listAllParts(existing);
+      const indexes = parts.map(part => part.PartNumber - 1);
+      existing.updatedAt = new Date().toISOString();
+      await putJsonObject(sessionObjectKey(uploadId), existing);
+      return res.json(sessionResponse(existing, indexes));
+    }
+
+    const current = await getCurrentVideo();
+    if (current && !req.body.replaceExisting) {
+      return res.status(409).json({
+        code: 'VIDEO_EXISTS',
+        filename: current.filename,
+        error: 'В Bucket уже есть видео. Для замены старое видео нужно удалить заранее.'
+      });
+    }
+    if (current && req.body.replaceExisting) {
+      await s3.send(new DeleteObjectCommand({ Bucket: BUCKET, Key: current.key }));
+      await s3.send(new DeleteObjectCommand({ Bucket: BUCKET, Key: CURRENT_KEY }));
+    }
+
+    const totalParts = Math.ceil(size / PART_SIZE);
+    if (totalParts > 10000) return res.status(400).json({ error: 'Слишком много частей для S3 Multipart. Увеличь CHUNK_SIZE_MB.' });
+    const key = `videos/${uploadId}${extension}`;
+    const contentType = contentTypeFor(originalName);
+    const created = await s3.send(new CreateMultipartUploadCommand({
+      Bucket: BUCKET,
+      Key: key,
+      ContentType: contentType,
+      ContentDisposition: `inline; filename*=UTF-8''${encodeURIComponent(originalName)}`,
+      CacheControl: 'private, max-age=3600'
+    }));
+
+    const session = {
+      uploadId,
+      multipartUploadId: created.UploadId,
+      key,
+      originalName,
+      extension,
+      contentType,
+      size,
+      fingerprint,
+      partSize: PART_SIZE,
+      totalParts,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString()
+    };
+    await putJsonObject(sessionObjectKey(uploadId), session);
+    res.status(201).json(sessionResponse(session, []));
+  } catch (error) { next(error); }
 });
 
-// Each request contains only one bounded chunk, not the whole multi-GB video.
-app.put('/api/uploads/:uploadId/chunks/:index', requireUploadPassword, requireUploadId,
-  express.raw({ type: 'application/octet-stream', limit: `${CHUNK_SIZE}b` }), async (req, res, next) => {
-    const session = readSession(req.uploadId);
+app.get('/api/uploads/:uploadId', requireBucket, requireUploadPassword, requireUploadId, async (req, res, next) => {
+  try {
+    const session = await getUploadSession(req.uploadId);
+    if (!session) return res.status(404).json({ error: 'Сеанс не найден или истёк. Начни загрузку заново.' });
+    const parts = await listAllParts(session);
+    res.json(sessionResponse(session, parts.map(part => part.PartNumber - 1)));
+  } catch (error) { next(error); }
+});
+
+// Return a short-lived URL for each part. Video bytes travel directly from the
+// browser to the private bucket, not through the Railway service/container.
+app.post('/api/uploads/:uploadId/presign', requireBucket, requireUploadPassword, requireUploadId, async (req, res, next) => {
+  try {
+    const session = await getUploadSession(req.uploadId);
     if (!session) return res.status(404).json({ error: 'Сеанс загрузки не найден. Начни загрузку заново.' });
-
-    const index = Number(req.params.index);
-    if (!Number.isSafeInteger(index) || index < 0 || index >= session.totalChunks) {
-      return res.status(400).json({ error: 'Некорректный номер части.' });
+    const indexes = req.body && req.body.indices;
+    if (!Array.isArray(indexes) || indexes.length < 1 || indexes.length > 40) {
+      return res.status(400).json({ error: 'Нужно передать от 1 до 40 номеров частей.' });
     }
-    const start = index * session.chunkSize;
-    const expectedLength = Math.min(session.chunkSize, session.size - start);
-    const contentRange = req.get('content-range') || '';
-    const expectedRange = `bytes ${start}-${start + expectedLength - 1}/${session.size}`;
-    if (contentRange !== expectedRange) return res.status(400).json({ error: 'Диапазон части не совпадает с ожидаемым.' });
-    if (!Buffer.isBuffer(req.body) || req.body.length !== expectedLength) {
-      return res.status(400).json({ error: 'Размер полученной части не совпадает с ожидаемым. Повтори загрузку.' });
-    }
-
-    if (session.receivedChunks.includes(index)) return res.json({ ok: true, alreadyReceived: true, index });
-    const lockKey = `${req.uploadId}:${index}`;
-    if (activeChunks.has(lockKey)) return res.status(409).json({ error: 'Эта часть уже загружается. Повтори запрос через несколько секунд.' });
-    activeChunks.add(lockKey);
-
-    let handle;
-    try {
-      handle = await fs.promises.open(session.file, 'r+');
-      let written = 0;
-      while (written < req.body.length) {
-        const result = await handle.write(req.body, written, req.body.length - written, start + written);
-        if (result.bytesWritten <= 0) throw new Error('Не удалось записать часть файла на диск.');
-        written += result.bytesWritten;
+    const urls = [];
+    for (const index of indexes) {
+      if (!Number.isSafeInteger(index) || index < 0 || index >= session.totalParts) {
+        return res.status(400).json({ error: 'Некорректный номер части.' });
       }
-      await handle.sync();
-      await handle.close();
-      handle = null;
-
-      const latest = readSession(req.uploadId);
-      if (!latest) return res.status(404).json({ error: 'Сеанс загрузки не найден.' });
-      if (!latest.receivedChunks.includes(index)) latest.receivedChunks.push(index);
-      latest.receivedChunks.sort((a, b) => a - b);
-      latest.updatedAt = new Date().toISOString();
-      writeJsonAtomic(latest.metadata, {
-        uploadId: latest.uploadId,
-        originalName: latest.originalName,
-        extension: latest.extension,
-        size: latest.size,
-        fingerprint: latest.fingerprint,
-        chunkSize: latest.chunkSize,
-        totalChunks: latest.totalChunks,
-        receivedChunks: latest.receivedChunks,
-        createdAt: latest.createdAt,
-        updatedAt: latest.updatedAt
-      });
-      res.json({ ok: true, index, receivedChunks: latest.receivedChunks.length, totalChunks: latest.totalChunks });
-    } catch (error) {
-      next(error);
-    } finally {
-      if (handle) await handle.close().catch(() => {});
-      activeChunks.delete(lockKey);
+      const url = await getSignedUrl(s3, new UploadPartCommand({
+        Bucket: BUCKET,
+        Key: session.key,
+        UploadId: session.multipartUploadId,
+        PartNumber: index + 1
+      }), { expiresIn: 60 * 60 });
+      urls.push({ index, url });
     }
-  }
-);
+    session.updatedAt = new Date().toISOString();
+    await putJsonObject(sessionObjectKey(req.uploadId), session);
+    res.json({ ok: true, urls });
+  } catch (error) { next(error); }
+});
 
-app.post('/api/uploads/:uploadId/complete', requireUploadPassword, requireUploadId, async (req, res, next) => {
-  const session = readSession(req.uploadId);
-  if (!session) return res.status(404).json({ error: 'Сеанс загрузки не найден. Начни загрузку заново.' });
-  if (session.receivedChunks.length !== session.totalChunks) {
-    return res.status(409).json({
-      error: 'Не все части загружены.',
-      receivedChunks: session.receivedChunks.length,
-      totalChunks: session.totalChunks
-    });
-  }
-
+app.post('/api/uploads/:uploadId/complete', requireBucket, requireUploadPassword, requireUploadId, async (req, res, next) => {
   try {
-    const partialStat = await fs.promises.stat(session.file);
-    if (partialStat.size !== session.size) return res.status(409).json({ error: 'Размер собранного файла не совпадает с исходным.' });
-
-    const finalFilename = `video${session.extension}`;
-    const finalPath = path.join(VIDEO_DIR, finalFilename);
-    const oldVideo = getStoredVideo();
-    const backupPath = oldVideo ? path.join(session.dir, `previous-${crypto.randomUUID()}${path.extname(oldVideo.filename)}`) : null;
-    let oldMoved = false;
-    let newMoved = false;
-
-    try {
-      if (oldVideo) {
-        await fs.promises.rename(oldVideo.fullPath, backupPath);
-        oldMoved = true;
-      }
-      await fs.promises.rename(session.file, finalPath);
-      newMoved = true;
-      writeMetadata({
-        filename: finalFilename,
-        originalName: session.originalName,
-        contentType: getVideoContentType(finalFilename)
+    const session = await getUploadSession(req.uploadId);
+    if (!session) return res.status(404).json({ error: 'Сеанс загрузки не найден.' });
+    const parts = await listAllParts(session);
+    if (parts.length !== session.totalParts) {
+      return res.status(409).json({
+        error: 'Не все части попали в хранилище.',
+        receivedChunks: parts.length,
+        totalChunks: session.totalParts
       });
-    } catch (error) {
-      if (newMoved) await fs.promises.unlink(finalPath).catch(() => {});
-      if (oldMoved) await fs.promises.rename(backupPath, oldVideo.fullPath).catch(() => {});
-      throw error;
     }
 
-    await fs.promises.rm(session.dir, { recursive: true, force: true });
-    const video = getStoredVideo();
-    res.json({ ok: true, filename: video.originalName, size: video.size, streamUrl: '/video' });
-  } catch (error) {
-    next(error);
-  }
-});
-
-// Stream only the requested byte range. No full-file buffering or transcoding.
-app.route('/video').get((req, res) => {
-  const video = getStoredVideo();
-  if (!video) return res.status(404).send('Видео пока не загружено.');
-
-  const fileSize = video.size;
-  const range = req.headers.range;
-  res.setHeader('Content-Type', getVideoContentType(video.filename, video.contentType));
-  res.setHeader('Accept-Ranges', 'bytes');
-  res.setHeader('Cache-Control', 'no-store');
-  res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodeURIComponent(video.originalName)}`);
-
-  if (!range) {
-    res.setHeader('Content-Length', fileSize);
-    return fs.createReadStream(video.fullPath).pipe(res);
-  }
-
-  const match = /^bytes=(\d*)-(\d*)$/.exec(range.trim());
-  if (!match || (!match[1] && !match[2])) {
-    res.setHeader('Content-Range', `bytes */${fileSize}`);
-    return res.status(416).end();
-  }
-
-  let start;
-  let end;
-  if (!match[1]) {
-    const suffixLength = Number(match[2]);
-    if (!Number.isSafeInteger(suffixLength) || suffixLength <= 0) {
-      res.setHeader('Content-Range', `bytes */${fileSize}`);
-      return res.status(416).end();
+    for (let i = 0; i < parts.length; i++) {
+      const expectedNumber = i + 1;
+      const expectedSize = Math.min(session.partSize, session.size - i * session.partSize);
+      if (parts[i].PartNumber !== expectedNumber || parts[i].Size !== expectedSize || !parts[i].ETag) {
+        return res.status(409).json({ error: `Часть ${expectedNumber} имеет неверный размер. Повтори загрузку этой части.` });
+      }
     }
-    start = Math.max(fileSize - suffixLength, 0);
-    end = fileSize - 1;
-  } else {
-    start = Number(match[1]);
-    end = match[2] ? Number(match[2]) : fileSize - 1;
-  }
 
-  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start >= fileSize || start > end) {
-    res.setHeader('Content-Range', `bytes */${fileSize}`);
-    return res.status(416).end();
-  }
-  end = Math.min(end, fileSize - 1);
-  res.status(206);
-  res.setHeader('Content-Range', `bytes ${start}-${end}/${fileSize}`);
-  res.setHeader('Content-Length', end - start + 1);
-  fs.createReadStream(video.fullPath, { start, end }).pipe(res);
-}).head((_req, res) => {
-  const video = getStoredVideo();
-  if (!video) return res.status(404).end();
-  res.setHeader('Content-Type', getVideoContentType(video.filename, video.contentType));
-  res.setHeader('Content-Length', video.size);
-  res.setHeader('Accept-Ranges', 'bytes');
-  res.setHeader('Cache-Control', 'no-store');
-  res.end();
+    const completed = await s3.send(new CompleteMultipartUploadCommand({
+      Bucket: BUCKET,
+      Key: session.key,
+      UploadId: session.multipartUploadId,
+      MultipartUpload: {
+        Parts: parts.map(part => ({ PartNumber: part.PartNumber, ETag: part.ETag }))
+      }
+    }));
+
+    const video = {
+      key: session.key,
+      filename: session.originalName,
+      size: session.size,
+      contentType: session.contentType,
+      etag: completed.ETag || null,
+      uploadedAt: new Date().toISOString()
+    };
+    await putJsonObject(CURRENT_KEY, video);
+    await s3.send(new DeleteObjectCommand({ Bucket: BUCKET, Key: sessionObjectKey(req.uploadId) }));
+    res.json({ ok: true, filename: video.filename, size: video.size, streamUrl: '/video' });
+  } catch (error) { next(error); }
 });
+
+function sendRedirect(res, url) {
+  res.status(302);
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Location', url);
+  return res.end();
+}
+
+app.route('/video')
+  .get(requireBucket, async (_req, res, next) => {
+    try {
+      const video = await getCurrentVideo();
+      if (!video) return res.status(404).send('Видео пока не загружено.');
+      const command = new GetObjectCommand({
+        Bucket: BUCKET,
+        Key: video.key,
+        ResponseContentType: video.contentType || 'application/octet-stream',
+        ResponseContentDisposition: `inline; filename*=UTF-8''${encodeURIComponent(video.filename || 'video')}`
+      });
+      const url = await getSignedUrl(s3, command, { expiresIn: SIGNED_URL_SECONDS });
+      return sendRedirect(res, url);
+    } catch (error) { next(error); }
+  })
+  .head(requireBucket, async (_req, res, next) => {
+    try {
+      const video = await getCurrentVideo();
+      if (!video) return res.status(404).end();
+      const command = new HeadObjectCommand({ Bucket: BUCKET, Key: video.key });
+      const url = await getSignedUrl(s3, command, { expiresIn: 60 * 60 });
+      return sendRedirect(res, url);
+    } catch (error) { next(error); }
+  });
 
 app.use('/api', (_req, res) => res.status(404).json({ error: 'API route not found.' }));
 app.use(express.static(path.join(__dirname, 'public')));
@@ -398,17 +368,50 @@ app.get('*', (_req, res) => res.sendFile(path.join(__dirname, 'public', 'index.h
 
 app.use((error, _req, res, _next) => {
   if (res.headersSent) return;
-  const status = error.status || error.statusCode || 500;
-  if (status === 413) return res.status(413).json({ error: 'Слишком большая часть загрузки. Уменьши CHUNK_SIZE_MB.' });
-  if (status === 400 && error.type === 'entity.parse.failed') return res.status(400).json({ error: 'Некорректные данные запроса.' });
   console.error(error);
-  res.status(status >= 400 && status < 600 ? status : 500).json({ error: status < 500 ? error.message : 'Внутренняя ошибка сервера.' });
+  const status = error.statusCode || error.status || 500;
+  if (status === 404 && (error.name === 'NoSuchUpload' || error.name === 'NoSuchKey')) {
+    return res.status(404).json({ error: 'Сеанс или объект в Bucket не найден. Начни загрузку заново.' });
+  }
+  res.status(status >= 400 && status < 500 ? status : 500).json({
+    error: status < 500 ? (error.message || 'Ошибка запроса.') : 'Ошибка Storage Bucket. Проверь AWS_* переменные и логи Railway.'
+  });
 });
 
-app.listen(PORT, () => {
-  console.log(`Video Room is running on port ${PORT}`);
-  console.log(`Video storage: ${VIDEO_DIR}`);
-  if (UPLOAD_PASSWORD === 'change-this-password') {
-    console.warn('IMPORTANT: set a unique UPLOAD_PASSWORD before exposing this app to the internet.');
+async function start() {
+  if (!bucketConfigured) {
+    console.error('Storage Bucket credentials are missing. Set AWS_ENDPOINT_URL, AWS_DEFAULT_REGION, AWS_S3_BUCKET_NAME, AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY.');
+  } else {
+    try {
+      // Railway Buckets are private. CORS allows browser PUTs only when the
+      // browser also has a valid short-lived presigned multipart URL.
+      await s3.send(new PutBucketCorsCommand({
+        Bucket: BUCKET,
+        CORSConfiguration: {
+          CORSRules: [{
+            AllowedOrigins: ['*'],
+            AllowedMethods: ['GET', 'HEAD', 'PUT'],
+            AllowedHeaders: ['*'],
+            ExposeHeaders: ['ETag'],
+            MaxAgeSeconds: 3600
+          }]
+        }
+      }));
+      console.log('Storage Bucket CORS configured.');
+    } catch (error) {
+      console.error('Could not configure bucket CORS automatically. Browser-to-bucket uploads may fail until CORS is configured.', error.message);
+    }
   }
+
+  app.listen(PORT, () => {
+    console.log(`Video Room (S3) is running on port ${PORT}`);
+    console.log(`Bucket configured: ${bucketConfigured}`);
+    console.log(`Multipart part size: ${PART_SIZE_MB} MiB`);
+    if (!UPLOAD_PASSWORD) console.warn('IMPORTANT: set UPLOAD_PASSWORD before allowing uploads.');
+  });
+}
+
+start().catch(error => {
+  console.error('Startup failed:', error);
+  process.exit(1);
 });
