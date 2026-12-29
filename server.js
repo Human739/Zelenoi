@@ -6,6 +6,7 @@ const express = require('express');
 const mime = require('mime-types');
 const crypto = require('crypto');
 const path = require('path');
+const { pipeline } = require('stream');
 const {
   S3Client,
   CreateMultipartUploadCommand,
@@ -330,36 +331,120 @@ app.post('/api/uploads/:uploadId/complete', requireBucket, requireUploadPassword
   } catch (error) { next(error); }
 });
 
-function sendRedirect(res, url) {
-  res.status(302);
-  res.setHeader('Cache-Control', 'no-store');
-  res.setHeader('Location', url);
-  return res.end();
+function contentDispositionFor(filename) {
+  const safeName = safeOriginalName(filename || 'video') || 'video';
+  const fallbackName = safeName.replace(/[^\x20-\x7E]/g, '_').replace(/["\\]/g, '_') || 'video';
+  return `inline; filename="${fallbackName}"; filename*=UTF-8''${encodeURIComponent(safeName)}`;
 }
 
+function normalizeByteRange(rangeHeader, totalSize) {
+  if (!rangeHeader) return null;
+  if (!Number.isSafeInteger(totalSize) || totalSize <= 0) return { invalid: true };
+
+  // S3 GetObject supports one byte range. Multiple ranges are deliberately
+  // rejected instead of silently transferring the entire multi-GB object.
+  const match = /^bytes=(\d*)-(\d*)$/i.exec(String(rangeHeader).trim());
+  if (!match || (!match[1] && !match[2])) return { invalid: true };
+
+  let start;
+  let end;
+  if (!match[1]) {
+    const suffixLength = Number(match[2]);
+    if (!Number.isSafeInteger(suffixLength) || suffixLength <= 0) return { invalid: true };
+    start = Math.max(totalSize - suffixLength, 0);
+    end = totalSize - 1;
+  } else {
+    start = Number(match[1]);
+    end = match[2] ? Number(match[2]) : totalSize - 1;
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || start >= totalSize || end < start) {
+      return { invalid: true };
+    }
+    end = Math.min(end, totalSize - 1);
+  }
+
+  return { start, end, header: `bytes=${start}-${end}` };
+}
+
+function setVideoHeaders(res, video, object = {}) {
+  res.setHeader('Accept-Ranges', 'bytes');
+  res.setHeader('Content-Type', object.ContentType || video.contentType || 'application/octet-stream');
+  res.setHeader('Content-Disposition', object.ContentDisposition || contentDispositionFor(video.filename));
+  res.setHeader('Cache-Control', 'private, no-store, no-transform');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+
+  if (object.ContentLength !== undefined && object.ContentLength !== null) {
+    res.setHeader('Content-Length', String(object.ContentLength));
+  } else if (Number.isSafeInteger(Number(video.size))) {
+    res.setHeader('Content-Length', String(Number(video.size)));
+  }
+  if (object.ContentRange) res.setHeader('Content-Range', object.ContentRange);
+  if (object.ETag) res.setHeader('ETag', object.ETag);
+  if (object.LastModified) res.setHeader('Last-Modified', new Date(object.LastModified).toUTCString());
+
+  // These headers are useful to browser-based players and harmless for native clients.
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Range, Accept, Content-Type');
+  res.setHeader('Access-Control-Expose-Headers', 'Accept-Ranges, Content-Length, Content-Range, Content-Type, ETag, Last-Modified');
+}
+
+app.options('/video', (_req, res) => {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Range, Accept, Content-Type');
+  res.setHeader('Access-Control-Max-Age', '86400');
+  return res.status(204).end();
+});
+
 app.route('/video')
-  .get(requireBucket, async (_req, res, next) => {
-    try {
-      const video = await getCurrentVideo();
-      if (!video) return res.status(404).send('Видео пока не загружено.');
-      const command = new GetObjectCommand({
-        Bucket: BUCKET,
-        Key: video.key,
-        ResponseContentType: video.contentType || 'application/octet-stream',
-        ResponseContentDisposition: `inline; filename*=UTF-8''${encodeURIComponent(video.filename || 'video')}`
-      });
-      const url = await getSignedUrl(s3, command, { expiresIn: SIGNED_URL_SECONDS });
-      return sendRedirect(res, url);
-    } catch (error) { next(error); }
-  })
   .head(requireBucket, async (_req, res, next) => {
     try {
       const video = await getCurrentVideo();
       if (!video) return res.status(404).end();
-      const command = new HeadObjectCommand({ Bucket: BUCKET, Key: video.key });
-      const url = await getSignedUrl(s3, command, { expiresIn: 60 * 60 });
-      return sendRedirect(res, url);
+
+      const object = await s3.send(new HeadObjectCommand({ Bucket: BUCKET, Key: video.key }));
+      setVideoHeaders(res, video, object);
+      return res.status(200).end();
     } catch (error) { next(error); }
+  })
+  .get(requireBucket, async (req, res, next) => {
+    try {
+      const video = await getCurrentVideo();
+      if (!video) return res.status(404).send('Видео пока не загружено.');
+
+      const totalSize = Number(video.size);
+      const range = normalizeByteRange(req.get('range'), totalSize);
+      if (range && range.invalid) {
+        res.setHeader('Accept-Ranges', 'bytes');
+        res.setHeader('Content-Range', `bytes */${totalSize}`);
+        return res.status(416).end();
+      }
+
+      const commandInput = { Bucket: BUCKET, Key: video.key };
+      if (range) commandInput.Range = range.header;
+
+      // Stream the requested bytes from S3 through Railway. No full-file buffer
+      // is created, so even multi-GB videos do not need to fit in RAM.
+      const object = await s3.send(new GetObjectCommand(commandInput));
+      setVideoHeaders(res, video, object);
+
+      const upstreamStatus = object.$metadata && object.$metadata.httpStatusCode;
+      res.status(range ? 206 : (upstreamStatus === 206 ? 206 : 200));
+      if (!object.Body) return res.end();
+
+      pipeline(object.Body, res, (error) => {
+        if (error) console.error('Video stream ended with an error:', error.message);
+      });
+    } catch (error) {
+      const status = error.$metadata && error.$metadata.httpStatusCode;
+      if (status === 416 || error.name === 'InvalidRange') {
+        const video = await getCurrentVideo().catch(() => null);
+        if (video) res.setHeader('Content-Range', `bytes */${Number(video.size) || 0}`);
+        res.setHeader('Accept-Ranges', 'bytes');
+        return res.status(416).end();
+      }
+      next(error);
+    }
   });
 
 app.use('/api', (_req, res) => res.status(404).json({ error: 'API route not found.' }));
